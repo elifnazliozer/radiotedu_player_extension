@@ -2,7 +2,7 @@
 /**
  * Plugin Name:       RadioTEDU Now Playing
  * Description:       Alttaki oynatıcı çubuğunu tam ekran "şimdi çalıyor" görünümüne açar: kapak ve senkron şarkı sözleri yan yana, aradaki çizgi sürüklenebilir; arka plan her istasyonun kendi renklerinde akar. Temaya dokunmaz; devre dışı bırakınca tamamen kalkar.
- * Version:           1.5.2
+ * Version:           1.6.1
  * Requires at least: 5.0
  * Requires PHP:      7.0
  * Author:            RadioTEDU
@@ -32,4 +32,13 @@ add_action(
 		);
 	},
 	20
+);
+
+// Must be registered before the theme's own back-button handler, hence in the head (see __rtNpBack in the script).
+add_action(
+	'wp_head',
+	function () {
+		echo '<script data-no-optimize="1" data-no-defer="1" data-cfasync="false" data-wpfc-render="false">window.__rtNpEarly=true;addEventListener("popstate",function(e){window.__rtNpBack&&window.__rtNpBack(e)});</script>' . "\n";
+	},
+	1
 );

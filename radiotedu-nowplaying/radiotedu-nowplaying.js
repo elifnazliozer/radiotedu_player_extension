@@ -50,13 +50,62 @@
     };
     const isPlaying = () => (audio ? !audio.paused : player.classList.contains('is-playing'));
 
+    // Like fetch + json, but gives up after a while: a server that never answers must not leave the view searching for ever.
+    const getJson = async (url, signal, ms) => {
+        const control = new AbortController();
+        const stop = () => control.abort();
+        if (signal.aborted) stop();
+        signal.addEventListener('abort', stop);
+        const limit = setTimeout(stop, ms);
+        try {
+            const response = await fetch(url, { signal: control.signal, headers: { Accept: 'application/json' } });
+            const at = performance.now();
+            return { ok: response.ok, status: response.status, date: Date.parse(response.headers.get('date')), at, body: response.ok ? await response.json() : null };
+        } finally {
+            clearTimeout(limit);
+            signal.removeEventListener('abort', stop);
+        }
+    };
+
+    // The song on air and how far the broadcast is into it: { track, artist, clock: { base: seconds, at: performance.now() } | null }.
+    // checked_at is up to ten seconds old on arrival (the server looks up the song after stamping it, then keeps the answer for a while),
+    // so the time of the response itself is what counts.
     const fetchLive = async (stationId, signal) => {
         const base = new URL(window.RadioTEDUConfig?.restBase || '/wp-json/radiotedu/v1/', location.href);
-        if (base.origin !== location.origin) return null; // never ask another site
-        const response = await fetch(new URL(`stations/${encodeURIComponent(stationId)}/live?player=1`, base), { signal, headers: { Accept: 'application/json' } });
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        const body = await response.json();
-        return body && 'data' in body ? body.data : body;
+        if (base.origin !== location.origin) return { track: '', artist: '', clock: null }; // never ask another site
+        const { ok, status, date, at, body } = await getJson(new URL(`stations/${encodeURIComponent(stationId)}/live?player=1`, base), signal, 15000);
+        if (!ok) throw new Error(`HTTP ${status}`);
+        const live = (body && 'data' in body ? body.data : body) || {};
+        const now = Math.max(date || 0, Date.parse(live.checked_at) || 0);
+        const seconds = now ? (now - Date.parse(live.track_started_at)) / 1000 : NaN;
+        return {
+            track: String(live.track || '').trim(),
+            artist: String(live.artist || '').trim(),
+            clock: seconds > -30 ? { base: Math.max(0, seconds), at } : null,
+        };
+    };
+
+    // ---- How far the listener is behind the broadcast ----
+    // On connecting, the stream server first sends 256 KB of recent sound in one go, and playing starts at its beginning.
+    // At 320 kbit/s that is 6.5 seconds, on the data-saver stream half a minute. Every pause or stall adds to it.
+    // audio.buffered cannot tell: Chrome shows only the next two seconds of what it holds.
+    const BURST_BITS = 262144 * 8;
+    const bitrate = (path) => (/-low\/?$/.test(path) ? 64000 : /-flac\/?$/.test(path) ? 900000 : 320000);
+    let heardFrom = null; // { at: performance.now(), time: audio.currentTime } when the current connection began to deliver
+    const markConnected = () => { heardFrom = { at: performance.now(), time: audio.currentTime }; };
+    if (audio) {
+        audio.addEventListener('loadstart', () => { heardFrom = null; });
+        audio.addEventListener('loadedmetadata', markConnected);
+        if (audio.readyState > 0) markConnected();
+    }
+    const listenerLag = () => {
+        if (!heardFrom) return null;
+        let burst = 0;
+        try {
+            const { hostname, pathname } = new URL(audio.currentSrc || audio.src);
+            if (hostname === 'stream.radiotedu.com') burst = BURST_BITS / bitrate(pathname);
+        } catch { /* no address: count only the pauses */ }
+        return Math.max(0, burst + (performance.now() - heardFrom.at) / 1000 - (audio.currentTime - heardFrom.time));
     };
 
     // ---- Lyrics (LRCLIB, the same source the theme uses, but keeping the timestamps) ----
@@ -67,11 +116,17 @@
         .replace(/\b(feat|featuring|ft)\b\.?.*$/, ' ')
         .replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
 
+    // 'remix', 'live'... when the part in brackets or after a dash says so, else ''
+    const version = (title) => (String(title || '').toLowerCase().match(/[([][^)\]]*[)\]]|\s[-–—]\s.*$/g) || []).join(' ')
+        .match(/\b(remix|mix|live|canlı|acoustic|akustik|unplugged|sped|slowed|extended|demo|cover)\b/)?.[1] || '';
+
     const matchScore = (item, track, artist) => {
         const wantTrack = normalize(track), wantArtist = normalize(artist);
         const gotTrack = normalize(item.trackName || item.name), gotArtist = normalize(item.artistName);
         if (!wantTrack || !gotTrack) return -1;
-        let score = gotTrack === wantTrack ? 12 : (gotTrack.includes(wantTrack) || wantTrack.includes(gotTrack) ? 5 : -8);
+        // A remix or live take has other timings than the original: only a last resort, and then without timestamps (see findLyrics).
+        let score = version(item.trackName || item.name) === version(track) ? 0 : -1;
+        score += gotTrack === wantTrack ? 12 : (gotTrack.includes(wantTrack) || wantTrack.includes(gotTrack) ? 5 : -8);
         if (wantArtist) score += gotArtist === wantArtist ? 8 : (gotArtist && (gotArtist.includes(wantArtist) || wantArtist.includes(gotArtist)) ? 3 : -5);
         return score;
     };
@@ -87,7 +142,17 @@
     };
     const parsePlain = (source) => String(source || '').split(/\r?\n/).map((text) => ({ time: null, text: text.trim() })).filter((line) => line.text).slice(0, 500);
 
+    const found = new Map(); // answers of this visit, so that reopening the view does not search again
     const findLyrics = async (track, artist, signal) => {
+        const key = `${artist}\n${track}`;
+        if (!found.has(key)) {
+            const answer = await searchLyrics(track, artist, signal);
+            if (found.size >= 40) found.delete(found.keys().next().value);
+            found.set(key, answer);
+        }
+        return found.get(key);
+    };
+    const searchLyrics = async (track, artist, signal) => {
         if (!artist) {
             const parts = track.match(/^(.+?)\s+[-–—]\s+(.+)$/);
             if (parts) [, artist, track] = parts;
@@ -99,19 +164,20 @@
         for (const [t, a] of queries) {
             const query = new URLSearchParams({ track_name: t });
             if (a) query.set('artist_name', a);
-            const response = await fetch(`https://lrclib.net/api/search?${query}`, { signal, headers: { Accept: 'application/json' } });
-            if (!response.ok) continue;
-            const results = await response.json();
+            const { ok, body: results } = await getJson(`https://lrclib.net/api/search?${query}`, signal, 10000);
+            if (!ok) continue;
             answered = true;
             const best = (Array.isArray(results) ? results : [])
                 .filter((item) => !item.instrumental && (item.syncedLyrics || item.plainLyrics))
                 .map((item) => ({ item, score: matchScore(item, track, artist) + (item.syncedLyrics ? 2 : 0) }))
-                .filter((entry) => entry.score >= 10 || (entry.score >= 8 && !entry.item.syncedLyrics))
+                .filter((entry) => entry.score >= 9 || (entry.score >= 7 && !entry.item.syncedLyrics))
                 .sort((x, y) => y.score - x.score)[0]?.item;
             if (!best) continue;
-            const synced = parseSynced(best.syncedLyrics);
-            const lines = synced.length ? synced : parsePlain(best.plainLyrics);
-            if (lines.length) return { lines, synced: synced.length > 0, duration: Number(best.duration) || 0 };
+            const sameVersion = version(best.trackName || best.name) === version(track);
+            const timed = parseSynced(best.syncedLyrics);
+            const synced = sameVersion && timed.length > 0;
+            const lines = synced ? timed : parsePlain(best.plainLyrics || timed.map((line) => line.text).join('\n'));
+            if (lines.length) return { lines, synced, duration: sameVersion ? Number(best.duration) || 0 : 0 };
         }
         if (!answered) throw new Error('LRCLIB unavailable');
         return null;
@@ -223,12 +289,11 @@
         .sheet, .grip, .empty { transition: transform ${BAR_MS}ms cubic-bezier(.32, .72, 0, 1); }
         .is-bar-away .sheet { transform: translateY(var(--drop, 0px)) scale(var(--grow, 1)); }
         .is-bar-away :is(.grip, .empty) { transform: translateY(calc(var(--bar, 92px) / 2)); }
-        .is-bar-away .resync { transform: translateY(var(--bar, 92px)); }
 
         .sheet { --art: min(100cqw - 80px, 100cqh - 164px, 640px); width: max(var(--art), 200px); padding-bottom: 12px; }
         .art { width: 100%; aspect-ratio: 1; background: var(--ink); box-shadow: 12px 12px 0 var(--accent); }
         .art img { width: 100%; height: 100%; display: block; object-fit: cover; }
-        .title { margin-top: 32px; font-size: clamp(22px, 3.4cqh, 32px); line-height: 1.2; font-weight: 800; letter-spacing: -.02em; text-wrap: balance;
+        .title { margin-top: 32px; font-size: clamp(22px, 3.4cqh, 32px); line-height: 1.2; font-weight: 800; letter-spacing: -.02em; text-wrap: balance; overflow-wrap: anywhere;
                  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
         .artist { margin-top: 4px; font-size: 17px; font-weight: 500; color: rgba(255, 255, 255, .82); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
         .time { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 10px; margin-top: 14px; font-size: 12px; font-weight: 600;
@@ -243,7 +308,7 @@
                     --np-fade: var(--bar, 92px); transition: --np-fade ${BAR_MS}ms cubic-bezier(.32, .72, 0, 1); }
         .is-bar-away .scroller { --np-fade: 0px; }
         .line { width: fit-content; max-width: 100%; padding: .26em 0; font-size: clamp(24px, 16px + 2.3cqw, 56px); line-height: 1.2; font-weight: 800; letter-spacing: -.02em;
-                text-wrap: balance; color: #fff; transition: color .3s ease; }
+                text-wrap: balance; overflow-wrap: anywhere; color: #fff; transition: color .3s ease; }
         .is-synced .line { cursor: pointer; color: rgba(255, 255, 255, .58); }
         .is-synced .line:hover, .is-synced .line.is-now { color: #fff; }
         .source { display: inline-block; margin-top: 40px; padding: 8px 0; font-size: 14px; font-weight: 600; color: rgba(255, 255, 255, .82); }
@@ -258,8 +323,8 @@
                 transition: transform .15s; }
         .pill:hover { transform: scale(1.04); }
         .empty .pill { margin-top: 14px; }
-        /* Quiet while the lyrics follow the song, in the station's accent once the listener has scrolled away. */
-        .resync { position: absolute; right: 24px; bottom: calc(20px + var(--bar, 92px)); width: 48px; background: var(--ink); color: #fff; transition: transform ${BAR_MS}ms cubic-bezier(.32, .72, 0, 1), background-color .2s, color .2s; }
+        /* Stays put when the bar slides away: a button must not move under the mouse. Quiet while the lyrics follow the song, in the station's accent once the listener has scrolled away. */
+        .resync { position: absolute; right: 24px; bottom: calc(20px + var(--bar, 92px)); width: 48px; background: var(--ink); color: #fff; transition: background-color .2s, color .2s; }
         .resync:hover { transform: none; }
         .resync.is-away { background: var(--accent); color: var(--on-accent); }
         .resync[aria-busy="true"] svg { animation: turn .8s linear infinite; }
@@ -294,7 +359,7 @@
             .np, .np.is-open { transform: none; transition: opacity .2s ease, visibility 0s .2s; }
             .np { opacity: 0; }
             .np.is-open { opacity: 1; transition-delay: 0s; }
-            .sheet, .grip, .resync, .empty, .scroller { transition: none; }
+            .sheet, .grip, .empty, .scroller { transition: none; }
             .views { transition: none; }
             .glow, .state, .resync svg { animation: none !important; }
             .g1 { transform: translate(-34vw, -30vh); } .g2 { transform: translate(38vw, 10vh); } .g3 { transform: translate(0, 46vh); } .g4 { transform: translate(-44vw, 44vh); }
@@ -370,6 +435,8 @@
     let view = 'split';     // 'cover' | 'split' | 'lyrics', follows from split
     let bar = readBar();
     let songKey = null;     // station + title + artist currently shown
+    let retryTimer = null;
+    let retries = 0;
     let songRequest = null; // AbortController for that song's requests
     let clock = null;       // { base: seconds into the song, at: performance.now() }
     let song = { status: 'idle', lines: [], synced: false, duration: 0 };
@@ -377,21 +444,33 @@
     let lyricsAllowed = null; // whether the current station can have lyrics; null = decide afresh
     let following = true;
     let activeLine = -1;
-    let lastPosition = null;
+    let ownClock = null;    // { key, clock }: set by tapping a line when the station's start time could not be used
     let timer = null;
     let returnFocus = null;
     let slideTimer = null;
     let settled = Promise.resolve(); // resolves when the opening slide has finished
 
-    // Seconds into the song for what is coming out of the speakers right now.
-    // The server clock marks the broadcast; the listener is behind it by whatever the browser has buffered.
+    // Seconds into the song for what is coming out of the speakers right now. Below zero: the listener still hears the song before.
+    // Stands still by itself while paused or stalled, as the lag then grows as fast as the clock.
     const position = () => {
-        if (!clock) return null;
-        if (!isPlaying()) return lastPosition;
-        let lag = 0;
-        if (audio?.buffered.length) lag = Math.max(0, audio.buffered.end(audio.buffered.length - 1) - audio.currentTime);
-        lastPosition = clock.base + (performance.now() - clock.at) / 1000 - lag + offset;
-        return lastPosition;
+        const lag = listenerLag();
+        if (!clock || lag === null) return null;
+        return clock.base + (performance.now() - clock.at) / 1000 - lag + offset;
+    };
+
+    // The server takes the moment it first saw a song for its start. If nobody was listening before us, that moment is
+    // just when we tuned in, halfway through the song. Such a start is worth nothing: better no highlighted line than a wrong one.
+    let tuned = { id: null, at: 0, titles: [] };
+    const watchStation = () => {
+        const now = readBar();
+        if (now.stationId !== tuned.id) tuned = { id: now.stationId, at: performance.now(), titles: [] };
+        if (now.title && tuned.titles.length < 3 && !tuned.titles.includes(now.title)) tuned.titles.push(now.title);
+    };
+    // titles[0] is the station's own name, shown until the first song is known
+    const usableClock = (live) => {
+        const first = tuned.titles.indexOf(live.track);
+        const unsure = live.clock && first >= 0 && first <= 1 && live.clock.base <= (live.clock.at - tuned.at) / 1000 + 2;
+        return unsure ? null : live.clock;
     };
 
     const formatTime = (seconds) => `${Math.floor(seconds / 60)}:${String(Math.floor(seconds % 60)).padStart(2, '0')}`;
@@ -415,6 +494,8 @@
         const src = bar.artwork;
         if (el.art.dataset.src === src) return;
         el.art.dataset.src = src;
+        el.art.hidden = !src;
+        if (!src) return;
         el.art.src = src;
         const large = largeArtwork(src);
         if (large !== src) {
@@ -501,40 +582,65 @@
 
     // ---- Song loading (only while the view is open) ----
 
+    // Failed or not on air yet: try again by itself, less and less often.
+    const retryLater = () => {
+        clearTimeout(retryTimer);
+        if (!isOpen || retries >= 6) return;
+        retries += 1;
+        retryTimer = setTimeout(loadSong, Math.min(30000, 3000 * 2 ** (retries - 1)));
+    };
+
     const loadSong = async () => {
+        clearTimeout(retryTimer);
         songRequest?.abort();
         const request = songRequest = new AbortController();
-        const { kind, stationId, title } = bar;
+        const { kind, stationId, title, subtitle } = bar;
+        const key = songKey;
         clock = null;
-        lastPosition = null;
         song = { status: 'idle', lines: [], synced: false, duration: 0 };
         if (Math.abs(offset) > 15) offset = 0; // a small shift is the listener's own delay and holds for the next song; a big one was that song's
 
         if (kind !== 'station' || !stationId || !lyricsAllowed) { renderLyrics(); return; }
         song.status = 'loading';
         renderLyrics();
-        let next;
+        let next, again = false;
         try {
-            const live = await fetchLive(stationId, request.signal);
-            const at = performance.now();
-            const track = String(live?.track || '').trim();
+            // Without the station's answer the bar still knows the song: its lyrics can be read, only not followed.
+            const live = await fetchLive(stationId, request.signal).catch(() => null);
             if (request.signal.aborted) return;
+            again = !live?.track;
+            const track = live?.track || (title === tuned.titles[0] ? '' : title);
             if (!track || track !== title) {
-                next = { status: 'idle' }; // the bar has not caught up (or there is no song); its next change loads again
+                next = { status: live ? 'idle' : 'error' }; // the bar has not caught up, or there is no song
+                again = true;
             } else {
-                const base = (Date.parse(live.checked_at) - Date.parse(live.track_started_at)) / 1000;
-                if (Number.isFinite(base) && base >= 0) clock = { base, at };
-                const found = await findLyrics(track, String(live.artist || '').trim(), request.signal);
-                next = found ? { status: 'ready', ...found } : { status: 'none' };
+                clock = live?.track ? usableClock(live) : null;
+                if (!clock && ownClock?.key === key) clock = ownClock.clock;
+                const result = await findLyrics(track, live?.track ? live.artist : subtitle, request.signal);
+                next = result ? { status: 'ready', ...result } : { status: 'none' };
             }
         } catch {
             next = { status: 'error' };
+            again = true;
         }
         await settled; // new lines would make the slide stutter
         if (request.signal.aborted) return;
         song = { lines: [], synced: false, duration: 0, ...next };
         renderLyrics();
         tick(true);
+        if (!again) return;
+        if (song.status === 'ready') refreshClock(request); else retryLater();
+    };
+
+    // The lyrics are there but the station did not answer: fetch only the clock, without redrawing anything.
+    const refreshClock = async (request) => {
+        for (const wait of [3000, 6000, 12000, 24000]) {
+            await new Promise((resolve) => { setTimeout(resolve, wait); });
+            if (request.signal.aborted || clock) return;
+            const live = await fetchLive(bar.stationId, request.signal).catch(() => null);
+            if (request.signal.aborted || clock) return;
+            if (live && live.track === bar.title) { clock = usableClock(live); tick(true); return; }
+        }
     };
 
     // ---- Sync button ----
@@ -562,22 +668,34 @@
         showSync('busy');
         let state = 'failed';
         try {
-            const live = await fetchLive(stationId, request.signal);
-            const at = performance.now();
-            const base = (Date.parse(live?.checked_at) - Date.parse(live?.track_started_at)) / 1000;
-            if (String(live?.track || '').trim() === title && Number.isFinite(base) && base >= 0) {
-                clock = { base, at };
-                if (wasFollowing) offset = 0;
-                state = 'done';
+            let live = await fetchLive(stationId, request.signal);
+            for (let i = 0; i < 2 && !live.track; i += 1) { // an empty answer now and then is normal
+                await new Promise((resolve) => { setTimeout(resolve, 2500); });
+                live = await fetchLive(stationId, request.signal);
             }
+            const fresh = live.track === title ? usableClock(live) : null;
+            if (fresh) {
+                clock = fresh;
+                if (wasFollowing) offset = 0;
+            }
+            if (fresh || (live.track === title && clock)) state = 'done'; // a line tapped by the listener stays the best clock there is
         } catch { /* the old clock keeps running */ }
         if (request.signal.aborted) return; // another song took over and has already reset the button
         showSync(state);
         tick(true);
     };
 
+    // Now and then the station answers without a song for a moment and the bar falls back to the station's name.
+    // The song that is playing stays up for that long instead of vanishing and coming back.
+    const HOLD_MS = 30000;
+    let blankSince = 0;
     const update = () => {
-        bar = readBar();
+        const now = readBar();
+        const blank = now.stationId === bar.stationId && now.title !== bar.title && now.title === tuned.titles[0] && song.status === 'ready';
+        if (!blank) blankSince = 0;
+        else if (!blankSince) { blankSince = performance.now(); setTimeout(() => { if (isOpen) update(); }, HOLD_MS + 100); return; }
+        else if (performance.now() - blankSince < HOLD_MS) return;
+        bar = now;
         renderBar();
         const allowed = canHaveLyrics(bar);
         if (allowed !== lyricsAllowed) {
@@ -588,6 +706,7 @@
         const key = [bar.kind, bar.stationId, bar.title, bar.subtitle].join('\n');
         if (key === songKey) return;
         songKey = key;
+        retries = 0;
         loadSong();
     };
 
@@ -683,9 +802,24 @@
     };
     ['pointermove', 'pointerdown', 'wheel', 'keydown', 'focusin'].forEach((type) => addEventListener(type, wake, { capture: true, passive: true }));
 
+    hasMouse.addEventListener('change', () => { if (isOpen) showBar(); }); // a tablet taken off its keyboard gets the bar back
+
     const afterSlide = (ms, done) => {
         clearTimeout(slideTimer);
         slideTimer = setTimeout(done, reducedMotion.matches ? 220 : ms + 30);
+    };
+
+    // On a phone the back button means "close this", not "leave the site" (which would stop the radio): the open view gets
+    // a history entry of its own. The theme answers every step back by loading the page again, so it must not hear of these;
+    // that takes a listener registered before the theme's, which the plugin prints in the page head. Without it: no entry.
+    let ownStep = false;
+    const canStep = () => !hasMouse.matches && window.__rtNpEarly === true;
+    const addStep = () => { if (canStep() && !history.state?.rtNowPlaying) history.pushState({ ...history.state, rtNowPlaying: true }, ''); };
+    const dropStep = () => { if (canStep() && history.state?.rtNowPlaying) { ownStep = true; history.back(); } };
+    window.__rtNpBack = (event) => {
+        if (!ownStep && !isOpen) return;
+        event.stopImmediatePropagation();
+        if (ownStep) ownStep = false; else close();
     };
 
     // Everything that costs layout happens before or after the slide, so that only the slide itself runs in between.
@@ -703,6 +837,7 @@
             afterSlide(OPEN_MS, () => { el.np.classList.add('is-settled'); resolve(); });
         });
         songKey = null; // the clock may have gone stale while closed
+        song.status = 'idle';
         lyricsAllowed = null;
         update();
         launcher.setAttribute('aria-expanded', 'true');
@@ -713,6 +848,7 @@
         timer = setInterval(tick, 200);
         el.close.focus({ preventScroll: true });
         showBar();
+        addStep();
     };
 
     const close = () => {
@@ -720,9 +856,11 @@
         isOpen = false;
         clearInterval(timer);
         observer.disconnect();
+        clearTimeout(retryTimer);
         songRequest?.abort();
         endDrag();
         showBar();
+        dropStep();
         launcher.setAttribute('aria-expanded', 'false');
         launcher.innerHTML = ICONS.up;
         relabel();
@@ -815,7 +953,14 @@
     // Lines wrap differently as the space changes: keep the sung one in place.
     new ResizeObserver(() => { if (isOpen && following && activeLine >= 0) scrollToLine(activeLine, false); }).observe(el.scroller);
 
-    el.action.addEventListener('click', () => (song.status === 'error' ? loadSong() : setView('cover')));
+    el.action.addEventListener('click', () => { if (song.status === 'error') { retries = 0; loadSong(); } else setView('cover'); });
+    addEventListener('online', () => { if (isOpen && (song.status === 'error' || song.status === 'loading')) { retries = 0; loadSong(); } });
+
+    // A cover that cannot be loaded gives way to the station's picture, never to a broken-image mark.
+    el.art.addEventListener('error', () => {
+        const spare = window.RadioTEDUConfig?.defaultStation?.artwork;
+        if (spare && el.art.src !== spare) el.art.src = spare; else el.art.hidden = true;
+    });
 
     el.full.hidden = !document.fullscreenEnabled;
     el.full.addEventListener('click', () => {
@@ -833,9 +978,16 @@
     el.resync.addEventListener('click', syncLyrics);
     el.scroller.addEventListener('click', (event) => {
         const line = event.target.closest('.line');
+        if (!line || !song.synced || !isPlaying()) return;
+        const { time } = song.lines[Number(line.dataset.index)];
         const pos = position();
-        if (!line || !song.synced || pos === null || !isPlaying()) return;
-        offset += song.lines[Number(line.dataset.index)].time - pos;
+        if (pos !== null) offset += time - pos;
+        else {
+            const lag = listenerLag();
+            if (lag === null) return;
+            clock = { base: time + lag - offset, at: performance.now() };
+            ownClock = { key: songKey, clock };
+        }
         following = true;
         tick(true);
     });
@@ -858,6 +1010,10 @@
     document.addEventListener('visibilitychange', () => { if (!document.hidden && isOpen) tick(true); });
     new ResizeObserver(() => { if (isOpen) measureBar(); }).observe(player);
     new MutationObserver(() => { relabel(); if (isOpen) { renderBar(); renderLyrics(); } }).observe(document.documentElement, { attributes: true, attributeFilter: ['lang'] });
+
+    // Runs also while closed: tells whether a song's start time can be trusted (see usableClock).
+    new MutationObserver(watchStation).observe(player, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: ['data-id'] });
+    watchStation();
 
     document.head.append(pageStyle);
     player.before(host);
