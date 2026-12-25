@@ -67,6 +67,17 @@
         }
     };
 
+    // The Date header is cut to whole seconds, so each answer alone is up to a second off. Over many answers the largest
+    // difference to our own clock comes ever closer to the truth.
+    const skew = { most: -Infinity, count: 0 };
+    const serverTime = (date, at) => {
+        if (!date) return 0;
+        if (Math.abs(date - at - skew.most) > 5000) { skew.most = -Infinity; skew.count = 0; } // woken from sleep, or the first answer
+        skew.most = Math.max(skew.most, date - at);
+        skew.count += 1;
+        return at + skew.most + 1000 / (skew.count + 1);
+    };
+
     // The song on air and how far the broadcast is into it: { track, artist, clock: { base: seconds, at: performance.now() } | null }.
     // checked_at is up to ten seconds old on arrival (the server looks up the song after stamping it, then keeps the answer for a while),
     // so the time of the response itself is what counts.
@@ -76,11 +87,12 @@
         const { ok, status, date, at, body } = await getJson(new URL(`stations/${encodeURIComponent(stationId)}/live?player=1`, base), signal, 15000);
         if (!ok) throw new Error(`HTTP ${status}`);
         const live = (body && 'data' in body ? body.data : body) || {};
-        const now = Math.max(date || 0, Date.parse(live.checked_at) || 0);
+        const now = Math.max(serverTime(date, at), Date.parse(live.checked_at) || 0);
         const seconds = now ? (now - Date.parse(live.track_started_at)) / 1000 : NaN;
         return {
             track: String(live.track || '').trim(),
             artist: String(live.artist || '').trim(),
+            known: live.track_start_known, // from live-clock.php; undefined without it
             clock: seconds > -30 ? { base: Math.max(0, seconds), at } : null,
         };
     };
@@ -88,6 +100,7 @@
     // ---- How far the listener is behind the broadcast ----
     // On connecting, the stream server first sends 256 KB of recent sound in one go, and playing starts at its beginning.
     // At 320 kbit/s that is 6.5 seconds, on the data-saver stream half a minute. Every pause or stall adds to it.
+    // (Measured against the live stream: right to a fifth of a second, which is what sound output adds.)
     // audio.buffered cannot tell: Chrome shows only the next two seconds of what it holds.
     const BURST_BITS = 262144 * 8;
     const bitrate = (path) => (/-low\/?$/.test(path) ? 64000 : /-flac\/?$/.test(path) ? 900000 : 320000);
@@ -105,13 +118,13 @@
             const { hostname, pathname } = new URL(audio.currentSrc || audio.src);
             if (hostname === 'stream.radiotedu.com') burst = BURST_BITS / bitrate(pathname);
         } catch { /* no address: count only the pauses */ }
-        return Math.max(0, burst + (performance.now() - heardFrom.at) / 1000 - (audio.currentTime - heardFrom.time));
+        return Math.max(0, burst + 0.2 + (performance.now() - heardFrom.at) / 1000 - (audio.currentTime - heardFrom.time));
     };
 
     // ---- Lyrics (LRCLIB, the same source the theme uses, but keeping the timestamps) ----
 
     const normalize = (value) => String(value || '')
-        .toLowerCase().replace(/ı/g, 'i').normalize('NFKD').replace(/[\u0300-\u036f]/g, '')
+        .toLowerCase().replace(/ı/g, 'i').normalize('NFKD').replace(/[\u0300-\u036f'’‘`´]/g, '')
         .replace(/\([^)]*\)|\[[^\]]*\]/g, ' ')
         .replace(/\b(feat|featuring|ft)\b\.?.*$/, ' ')
         .replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
@@ -142,6 +155,16 @@
     };
     const parsePlain = (source) => String(source || '').split(/\r?\n/).map((text) => ({ time: null, text: text.trim() })).filter((line) => line.text).slice(0, 500);
 
+    // The archive often holds several versions of a song (single, album, video) under one name, with timestamps many seconds apart.
+    // The length most entries agree on is the usual one, and among those the one whose first line comes neither early nor late.
+    const usualVersion = (items) => {
+        const near = (a, b) => Math.abs((Number(a.duration) || 0) - (Number(b.duration) || 0)) <= 2;
+        const groups = items.map((item) => items.filter((other) => near(item, other)));
+        const group = groups.reduce((most, next) => (next.length > most.length ? next : most), []);
+        const first = (item) => parseSynced(item.syncedLyrics).find((line) => line.text)?.time ?? Infinity;
+        return [...group].sort((a, b) => first(a) - first(b))[Math.floor((group.length - 1) / 2)];
+    };
+
     const found = new Map(); // answers of this visit, so that reopening the view does not search again
     const findLyrics = async (track, artist, signal) => {
         const key = `${artist}\n${track}`;
@@ -167,11 +190,12 @@
             const { ok, body: results } = await getJson(`https://lrclib.net/api/search?${query}`, signal, 10000);
             if (!ok) continue;
             answered = true;
-            const best = (Array.isArray(results) ? results : [])
+            const ranked = (Array.isArray(results) ? results : [])
                 .filter((item) => !item.instrumental && (item.syncedLyrics || item.plainLyrics))
                 .map((item) => ({ item, score: matchScore(item, track, artist) + (item.syncedLyrics ? 2 : 0) }))
                 .filter((entry) => entry.score >= 9 || (entry.score >= 7 && !entry.item.syncedLyrics))
-                .sort((x, y) => y.score - x.score)[0]?.item;
+                .sort((x, y) => y.score - x.score);
+            const best = usualVersion(ranked.filter((entry) => entry.score === ranked[0].score).map((entry) => entry.item));
             if (!best) continue;
             const sameVersion = version(best.trackName || best.name) === version(track);
             const timed = parseSynced(best.syncedLyrics);
@@ -440,6 +464,7 @@
     let songRequest = null; // AbortController for that song's requests
     let clock = null;       // { base: seconds into the song, at: performance.now() }
     let song = { status: 'idle', lines: [], synced: false, duration: 0 };
+    let offsetFor = null;   // the song that correction belongs to
     let offset = 0;         // seconds, set when the listener taps the line being sung
     let lyricsAllowed = null; // whether the current station can have lyrics; null = decide afresh
     let following = true;
@@ -468,6 +493,7 @@
     };
     // titles[0] is the station's own name, shown until the first song is known
     const usableClock = (live) => {
+        if (typeof live.known === 'boolean') return live.known ? live.clock : null; // the server can tell
         const first = tuned.titles.indexOf(live.track);
         const unsure = live.clock && first >= 0 && first <= 1 && live.clock.base <= (live.clock.at - tuned.at) / 1000 + 2;
         return unsure ? null : live.clock;
@@ -582,6 +608,47 @@
 
     // ---- Song loading (only while the view is open) ----
 
+    // ---- Watching for the next song ----
+    // The server knows a song's start only as well as somebody was asking when it began (see live-clock.php). The theme asks every
+    // five seconds, and not at all in a background tab. So close to the expected end we ask more often; the answer itself is not needed.
+    // Only for listeners who have used the lyrics before, and never for stations without lyrics.
+    const WATCH_MS = 2500;
+    const usesLyrics = () => { try { return localStorage.getItem('rt_np_lyrics') === '1'; } catch { return isOpen; } };
+    let endsAt = null;      // performance.now() at which the broadcast should reach the next song
+    let titleSince = performance.now();
+    let watchedTitle = '';
+    let watchCount = 0;
+    const noteTitle = (title) => {
+        if (title === watchedTitle) return false;
+        watchedTitle = title;
+        titleSince = performance.now();
+        endsAt = null;
+        return true;
+    };
+    const expectEnd = (live, result) => { endsAt = live?.clock && result?.duration && usableClock(live) ? live.clock.at + (result.duration - live.clock.base) * 1000 : null; };
+    const scout = async (now) => { // the view is closed: learn the length of the new song (and have its lyrics ready)
+        try {
+            const { signal } = new AbortController();
+            const live = await fetchLive(now.stationId, signal);
+            if (!live.track || live.track !== now.title) return;
+            const result = await findLyrics(live.track, live.artist, signal);
+            if (watchedTitle === now.title) expectEnd(live, result);
+        } catch { /* the fixed times below do as well */ }
+    };
+    const watch = () => {
+        const now = readBar();
+        if (now.kind !== 'station' || !now.stationId || !canHaveLyrics(now) || !isPlaying() || !usesLyrics()) return;
+        const time = performance.now();
+        if (noteTitle(now.title) && !isOpen && now.title !== tuned.titles[0]) scout(now);
+        watchCount += 1;
+        const age = (time - titleSince) / 1000;
+        const soon = endsAt ? time > endsAt - 12000 && time < endsAt + 30000 : age < 25 || (age > 150 && age < 420); // just after a change it may be a jingle, with the song still to come
+        if (!soon && !(document.hidden && watchCount % 2 === 0)) return;
+        const base = new URL(window.RadioTEDUConfig?.restBase || '/wp-json/radiotedu/v1/', location.href);
+        if (base.origin === location.origin) getJson(new URL(`stations/${encodeURIComponent(now.stationId)}/live?clock=1`, base), new AbortController().signal, 8000).catch(() => {});
+    };
+    setInterval(watch, WATCH_MS);
+
     // Failed or not on air yet: try again by itself, less and less often.
     const retryLater = () => {
         clearTimeout(retryTimer);
@@ -598,7 +665,7 @@
         const key = songKey;
         clock = null;
         song = { status: 'idle', lines: [], synced: false, duration: 0 };
-        if (Math.abs(offset) > 15) offset = 0; // a small shift is the listener's own delay and holds for the next song; a big one was that song's
+        if (key !== offsetFor) { offset = 0; offsetFor = key; } // a tapped line corrects that song only: carried on, one stray tap would spoil every song after it
 
         if (kind !== 'station' || !stationId || !lyricsAllowed) { renderLyrics(); return; }
         song.status = 'loading';
@@ -617,6 +684,7 @@
                 clock = live?.track ? usableClock(live) : null;
                 if (!clock && ownClock?.key === key) clock = ownClock.clock;
                 const result = await findLyrics(track, live?.track ? live.artist : subtitle, request.signal);
+                if (live?.track) { noteTitle(title); expectEnd(live, result); }
                 next = result ? { status: 'ready', ...result } : { status: 'none' };
             }
         } catch {
@@ -836,6 +904,7 @@
         settled = new Promise((resolve) => {
             afterSlide(OPEN_MS, () => { el.np.classList.add('is-settled'); resolve(); });
         });
+        if (canHaveLyrics(readBar())) { try { localStorage.setItem('rt_np_lyrics', '1'); } catch { /* storage may be off */ } }
         songKey = null; // the clock may have gone stale while closed
         song.status = 'idle';
         lyricsAllowed = null;
